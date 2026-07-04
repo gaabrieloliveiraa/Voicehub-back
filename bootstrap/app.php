@@ -15,5 +15,23 @@ return Application::configure(basePath: dirname(__DIR__))
         //
     })
     ->withExceptions(function (Exceptions $exceptions) {
-        //
+        $exceptions->render(function (\App\Domain\SchedulingAndLessons\Exceptions\AppointmentConflictException $e, $request) {
+            return response()->json(['message' => $e->getMessage()], 409);
+        });
+
+        $exceptions->render(function (\App\Domain\SchedulingAndLessons\Exceptions\InvalidStudentReferenceException $e, $request) {
+            return response()->json(['message' => 'The selected student is invalid.'], 422);
+        });
+
+        $exceptions->render(function (\App\Domain\SchedulingAndLessons\Exceptions\StudentNotFoundException $e, $request) {
+            return response()->json(['message' => 'Student not found.'], 404);
+        });
+
+        $exceptions->render(function (\App\Domain\SchedulingAndLessons\Exceptions\AppointmentNotFoundException $e, $request) {
+            return response()->json(['message' => 'Appointment not found.'], 404);
+        });
+
+        $exceptions->render(function (\App\Domain\SchedulingAndLessons\Exceptions\InvalidPeriodException|\App\Domain\SchedulingAndLessons\Exceptions\InvalidStudentDataException $e, $request) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        });
     })->create();
