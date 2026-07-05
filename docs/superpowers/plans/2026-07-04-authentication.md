@@ -666,6 +666,12 @@ curl -s -c "$COOKIE_JAR" -b "$COOKIE_JAR" http://127.0.0.1:8020/api/user \
   -H "Origin: http://localhost:5173" -H "Accept: application/json" \
   -o /dev/null -w "protected-after-register: %{http_code}\n"
 
+# IMPORTANT: /register logs the user in and regenerates the session, which rotates
+# the XSRF-TOKEN cookie. Re-read it from the jar now — reusing the pre-register
+# value here causes a 419 on logout (confirmed live during this task's execution).
+XSRF_TOKEN_RAW=$(grep XSRF-TOKEN "$COOKIE_JAR" | awk '{print $NF}')
+XSRF_TOKEN=$(php -r 'echo urldecode($argv[1]);' "$XSRF_TOKEN_RAW")
+
 curl -s -c "$COOKIE_JAR" -b "$COOKIE_JAR" -X POST http://127.0.0.1:8020/logout \
   -H "Origin: http://localhost:5173" -H "Accept: application/json" \
   -H "X-XSRF-TOKEN: $XSRF_TOKEN" \
@@ -679,9 +685,9 @@ kill $SERVER_PID
 rm -f "$COOKIE_JAR"
 ```
 
-Expected: `csrf-cookie: 200`ish (204/200), `register: 204`, `protected-after-register: 200`, `logout: 204`, `protected-after-logout: 401`.
+Expected: `csrf-cookie: 200`ish (204/200), `register: 201` (Fortify's `RegisterResponse` returns 201 for JSON, confirmed against installed v1.37.2 — not 204), `protected-after-register: 200`, `logout: 204`, `protected-after-logout: 401`.
 
-If any status doesn't match, re-run the failing `curl` line without `-o /dev/null -w ...` (i.e. print the full response body) to see the actual error — CSRF/cookie flows are known to be fiddly to get exactly right on the first try; this is expected debugging, not a sign the feature is broken. Common culprits: the `XSRF-TOKEN` cookie value needing different decoding, or the `Origin` header not matching an entry in `SANCTUM_STATEFUL_DOMAINS`/`config('cors.allowed_origins')` exactly.
+If any status doesn't match, re-run the failing `curl` line without `-o /dev/null -w ...` (i.e. print the full response body) to see the actual error — CSRF/cookie flows are known to be fiddly to get exactly right on the first try; this is expected debugging, not a sign the feature is broken. Common culprits: the `XSRF-TOKEN` cookie value needing different decoding, the `Origin` header not matching an entry in `SANCTUM_STATEFUL_DOMAINS`/`config('cors.allowed_origins')` exactly, or (as above) reusing a stale `XSRF-TOKEN` captured before a session-regenerating call like `/register` or `/login`.
 
 - [ ] **Step 3: No commit needed** (verification-only task; if Step 2 required a real fix to application code, that fix belongs in whichever earlier task's file it touches — go back and amend that task's commit reasoning in the report, not a new ad-hoc commit here).
 
