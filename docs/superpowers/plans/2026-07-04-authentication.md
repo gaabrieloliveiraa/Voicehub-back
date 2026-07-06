@@ -13,7 +13,8 @@
 - Self-registration always creates exactly one new `Tenant` per registration (1 user : 1 tenant model, unchanged from the core). `tenant_id` is never accepted from client input anywhere in this plan.
 - Sessions are cookie-based (Sanctum SPA mode) — never a Bearer token stored in `localStorage`.
 - CORS: `supports_credentials => true`; `allowed_origins` is an explicit list of the frontend's dev origins, never `*`.
-- Login and registration failures never reveal whether an email exists — wrong password and nonexistent email must produce the identical generic message.
+- **Login never reveals whether an email exists** — wrong password and nonexistent email must produce the identical generic message (Task 4).
+- **Registration never reveals whether an email is already taken, and never auto-authenticates the requester as a side effect of registering.** A registration request for an email that already belongs to another tenant must produce the exact same response (status and body) as a registration for a genuinely new email — no distinguishing validation error, no differential timing behavior addressed beyond that. Critically: registration must never log the requester in as the pre-existing account when the email already exists (that would be an account-takeover vector, not just an information leak) — so **no registration path auto-authenticates**, uniform across both outcomes. A newly registered user logs in afterward via the normal `POST /login` flow (Task 4's own anti-enumeration protections already cover that path). *(Revised 2026-07-05: the original constraint text bundled login and registration together without accounting for Fortify's default auto-login-on-register behavior, which cannot safely reveal-nothing while also auto-logging someone in. See Task 3 for the resulting design: a hand-rolled registration controller replaces Fortify's built-in one.)*
 - Passwords hashed via Laravel's `Hash::make` (bcrypt), minimum 8 characters (Laravel's `Password::default()`).
 - Commit after every task.
 
@@ -247,17 +248,23 @@ git commit -m "feat(infra): configure Sanctum SPA stateful auth and restrictive 
 
 ---
 
-### Task 3: `CreateNewUser` action creates a Tenant
+### Task 3 (Revised 2026-07-05): Hand-rolled registration — creates a Tenant, never reveals duplicate emails, never auto-authenticates
+
+> **Why this replaced the original Task 3:** the original version customized Fortify's `CreateNewUser` action but kept Fortify's built-in `RegisteredUserController`, which unconditionally logs in whatever user `create()` returns. A task review during execution (2026-07-05) surfaced that the plan's own anti-enumeration constraint can't be satisfied that way: if a duplicate-email registration silently returned the *existing* user to avoid a revealing validation error, Fortify's controller would then auto-log the requester into that pre-existing account — an account-takeover bug, not just an information leak. The fix is to stop using Fortify's registration route entirely and hand-roll a controller that never auto-authenticates, so revealing nothing is safe by construction. See the Global Constraints section's revised registration bullet.
 
 **Files:**
-- Modify: `app/Actions/Fortify/CreateNewUser.php`
+- Modify: `config/fortify.php` (disable the `registration` feature — Fortify's own `/register` route no longer exists)
+- Modify: `app/Actions/Fortify/CreateNewUser.php` (now a plain action, no longer implements Fortify's `CreatesNewUsers` contract, no longer validates — validation moves to the new controller)
+- Modify: `app/Providers/FortifyServiceProvider.php` (remove the now-unused `Fortify::createUsersUsing(...)` call and its `use` import)
+- Create: `app/Http/Controllers/Auth/RegisteredUserController.php`
+- Modify: `routes/web.php` (add the hand-rolled `POST /register` route)
 - Test: `tests/Feature/Auth/RegistrationTest.php`
 
 **Interfaces:**
-- Consumes: `TransactionManagerInterface` (already bound in `App\Providers\DomainServiceProvider` from the core plan), `App\Models\Tenant`, `App\Models\User`.
-- Produces: working `POST /register` behavior that Task 4's login tests and Task 5's manual verification depend on.
+- Consumes: `TransactionManagerInterface` (already bound in `App\Providers\DomainServiceProvider`), `App\Models\Tenant`, `App\Models\User`, `App\Actions\Fortify\PasswordValidationRules` (published by Task 1).
+- Produces: `POST /register` — always returns `201` with an empty JSON body, regardless of whether the email was new or already taken, and never establishes a session. Task 4's login tests are unaffected (they don't depend on registration's response shape). Task 5's manual verification and Task 7/9's frontend must NOT expect a session after registering — see their respective revision notes.
 
-- [ ] **Step 1: Write the failing test**
+- [ ] **Step 1: Write the failing tests**
 
 ```php
 <?php
@@ -273,7 +280,7 @@ class RegistrationTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_registration_creates_a_tenant_and_user(): void
+    public function test_registration_creates_a_tenant_and_user_for_a_new_email(): void
     {
         $response = $this->postJson('/register', [
             'name' => 'Ana Silva',
@@ -282,7 +289,7 @@ class RegistrationTest extends TestCase
             'password_confirmation' => 'Str0ng!Passw0rd',
         ]);
 
-        $response->assertStatus(204);
+        $response->assertStatus(201);
         $this->assertDatabaseCount('tenants', 1);
 
         $user = User::where('email', 'ana@example.com')->first();
@@ -292,20 +299,46 @@ class RegistrationTest extends TestCase
         $this->assertSame($tenant->id, $user->tenant_id);
     }
 
-    public function test_registration_rejects_duplicate_email(): void
+    public function test_registration_does_not_authenticate_the_new_user(): void
     {
-        $tenant = Tenant::factory()->create();
-        User::factory()->for($tenant)->create(['email' => 'ana@example.com']);
-
-        $response = $this->postJson('/register', [
+        $this->postJson('/register', [
             'name' => 'Ana Silva',
             'email' => 'ana@example.com',
             'password' => 'Str0ng!Passw0rd',
             'password_confirmation' => 'Str0ng!Passw0rd',
         ]);
 
-        $response->assertStatus(422);
-        $response->assertJsonValidationErrors(['email']);
+        $this->assertGuest();
+    }
+
+    public function test_registration_with_duplicate_email_returns_the_identical_response_and_creates_nothing(): void
+    {
+        $existingTenant = Tenant::factory()->create();
+        User::factory()->for($existingTenant)->create(['email' => 'ana@example.com']);
+
+        $newEmailResponse = $this->postJson('/register', [
+            'name' => 'Bruna Costa',
+            'email' => 'bruna@example.com',
+            'password' => 'Str0ng!Passw0rd',
+            'password_confirmation' => 'Str0ng!Passw0rd',
+        ]);
+
+        $duplicateEmailResponse = $this->postJson('/register', [
+            'name' => 'Ana Impostor',
+            'email' => 'ana@example.com',
+            'password' => 'Str0ng!Passw0rd',
+            'password_confirmation' => 'Str0ng!Passw0rd',
+        ]);
+
+        $newEmailResponse->assertStatus(201);
+        $duplicateEmailResponse->assertStatus(201);
+        $this->assertSame($newEmailResponse->getContent(), $duplicateEmailResponse->getContent());
+
+        // Only the pre-existing tenant plus the one created for bruna@example.com — none for the duplicate attempt.
+        $this->assertDatabaseCount('tenants', 2);
+        $this->assertDatabaseCount('users', 2);
+        $this->assertDatabaseMissing('users', ['name' => 'Ana Impostor']);
+        $this->assertGuest();
     }
 
     public function test_registration_rejects_weak_password(): void
@@ -351,7 +384,7 @@ class RegistrationTest extends TestCase
             'password_confirmation' => 'Str0ng!Passw0rd',
         ]);
 
-        $response->assertStatus(204);
+        $response->assertStatus(201);
         $this->assertDatabaseHas('users', ['name' => '<script>alert(1)</script>']);
     }
 
@@ -380,6 +413,27 @@ class RegistrationTest extends TestCase
         $response->assertStatus(422);
         $response->assertJsonValidationErrors(['name']);
     }
+
+    public function test_registration_is_rate_limited(): void
+    {
+        for ($i = 0; $i < 6; $i++) {
+            $this->postJson('/register', [
+                'name' => "User $i",
+                'email' => "user{$i}@example.com",
+                'password' => 'Str0ng!Passw0rd',
+                'password_confirmation' => 'Str0ng!Passw0rd',
+            ])->assertStatus(201);
+        }
+
+        $response = $this->postJson('/register', [
+            'name' => 'One Too Many',
+            'email' => 'one-too-many@example.com',
+            'password' => 'Str0ng!Passw0rd',
+            'password_confirmation' => 'Str0ng!Passw0rd',
+        ]);
+
+        $response->assertStatus(429);
+    }
 }
 ```
 
@@ -388,11 +442,19 @@ class RegistrationTest extends TestCase
 ```bash
 php artisan test --filter=RegistrationTest
 ```
-Expected: FAIL — the published `CreateNewUser` action doesn't create a `Tenant`, and `Fortify::createUsersUsing()` hasn't been registered yet, so `POST /register` will 500 with "Target class [Laravel\Fortify\Contracts\CreatesNewUsers] does not exist."
+Expected: FAIL — `POST /register` doesn't exist yet under this new design (Fortify's own route will be removed in Step 3, and the hand-rolled one doesn't exist until Step 5), so every request 404s.
 
-- [ ] **Step 3: Rewrite `CreateNewUser`**
+- [ ] **Step 3: Disable Fortify's registration feature**
 
-Replace the contents of `app/Actions/Fortify/CreateNewUser.php` with:
+Open `config/fortify.php` and change the `'features'` array (set in the original Task 1) to empty — registration is no longer Fortify's responsibility:
+
+```php
+'features' => [],
+```
+
+- [ ] **Step 4: Simplify `CreateNewUser` into a plain creation action**
+
+Replace the contents of `app/Actions/Fortify/CreateNewUser.php` with (no longer implements Fortify's `CreatesNewUsers` contract, no longer validates — the controller does that before ever calling this):
 
 ```php
 <?php
@@ -403,25 +465,15 @@ use App\Domain\SchedulingAndLessons\Ports\TransactionManagerInterface;
 use App\Models\Tenant;
 use App\Models\User;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Facades\Validator;
-use Laravel\Fortify\Contracts\CreatesNewUsers;
 
-class CreateNewUser implements CreatesNewUsers
+class CreateNewUser
 {
-    use PasswordValidationRules;
-
     public function __construct(private readonly TransactionManagerInterface $transactions)
     {
     }
 
     public function create(array $input): User
     {
-        Validator::make($input, [
-            'name' => ['required', 'string', 'max:255'],
-            'email' => ['required', 'string', 'email', 'max:255', 'unique:'.User::class],
-            'password' => $this->passwordRules(),
-        ])->validate();
-
         return $this->transactions->run(function () use ($input) {
             $tenant = Tenant::create(['name' => $input['name']]);
 
@@ -436,36 +488,79 @@ class CreateNewUser implements CreatesNewUsers
 }
 ```
 
-- [ ] **Step 4: Register the action**
+- [ ] **Step 5: Write `RegisteredUserController`**
 
-Open `app/Providers/FortifyServiceProvider.php`. Add this line to the top of the `boot()` method (add the `use` import at the top of the file too):
+Create `app/Http/Controllers/Auth/RegisteredUserController.php`:
 
 ```php
+<?php
+
+namespace App\Http\Controllers\Auth;
+
 use App\Actions\Fortify\CreateNewUser;
-use Laravel\Fortify\Fortify;
-```
+use App\Actions\Fortify\PasswordValidationRules;
+use App\Http\Controllers\Controller;
+use App\Models\User;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Validator;
 
-```php
-public function boot(): void
+class RegisteredUserController extends Controller
 {
-    Fortify::createUsersUsing(CreateNewUser::class);
+    use PasswordValidationRules;
 
-    // ...keep any existing RateLimiter::for(...) calls already in this method below this line
+    public function __construct(private readonly CreateNewUser $createNewUser)
+    {
+    }
+
+    public function store(Request $request): JsonResponse
+    {
+        $input = $request->all();
+
+        Validator::make($input, [
+            'name' => ['required', 'string', 'max:255'],
+            'email' => ['required', 'string', 'email', 'max:255'],
+            'password' => $this->passwordRules(),
+        ])->validate();
+
+        if (! User::where('email', $input['email'])->exists()) {
+            $this->createNewUser->create($input);
+        }
+
+        return response()->json(null, 201);
+    }
 }
 ```
 
-- [ ] **Step 5: Run test to verify it passes**
+Note the deliberate absence of a `unique:users` rule on `email` — that validation rule is exactly the mechanism that would reveal a duplicate email via a distinguishable `422`. Existence is checked separately, after validation, and never surfaces in the response either way.
+
+- [ ] **Step 6: Register the route**
+
+Open `routes/web.php` and add (keep any existing content in the file, e.g. a default welcome route):
+
+```php
+use App\Http\Controllers\Auth\RegisteredUserController;
+use Illuminate\Support\Facades\Route;
+
+Route::post('/register', [RegisteredUserController::class, 'store'])->middleware('throttle:6,1');
+```
+
+- [ ] **Step 7: Remove the now-dead Fortify registration wiring**
+
+Open `app/Providers/FortifyServiceProvider.php`. Remove the `use App\Actions\Fortify\CreateNewUser;` import and the `Fortify::createUsersUsing(CreateNewUser::class);` line from `boot()` — Fortify no longer owns registration, so this binding is dead code. Leave the `use Laravel\Fortify\Fortify;` import, any `RateLimiter::for(...)` closures, and the two-factor redirect binding untouched.
+
+- [ ] **Step 8: Run tests to verify they pass**
 
 ```bash
 php artisan test --filter=RegistrationTest
 ```
-Expected: PASS (8 tests).
+Expected: PASS (10 tests).
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 9: Commit**
 
 ```bash
-git add app/Actions/Fortify/CreateNewUser.php app/Providers/FortifyServiceProvider.php tests/Feature/Auth/RegistrationTest.php
-git commit -m "feat(auth): create a tenant for every new registration"
+git add config/fortify.php app/Actions/Fortify/CreateNewUser.php app/Providers/FortifyServiceProvider.php app/Http/Controllers/Auth/RegisteredUserController.php routes/web.php tests/Feature/Auth/RegistrationTest.php
+git commit -m "fix(auth): replace Fortify's auto-login registration with a hand-rolled controller that never reveals duplicate emails or auto-authenticates"
 ```
 
 ---
