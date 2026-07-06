@@ -11,7 +11,7 @@ class RegistrationTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_registration_creates_a_tenant_and_user(): void
+    public function test_registration_creates_a_tenant_and_user_for_a_new_email(): void
     {
         $response = $this->postJson('/register', [
             'name' => 'Ana Silva',
@@ -20,12 +20,6 @@ class RegistrationTest extends TestCase
             'password_confirmation' => 'Str0ng!Passw0rd',
         ]);
 
-        // Fortify v1.37.2's default RegisterResponse returns 201 for JSON
-        // requests (see vendor/laravel/fortify/src/Http/Responses/RegisterResponse.php),
-        // not 204 as originally planned. No custom response binding exists in
-        // this codebase, and the frontend AuthContext treats any 2xx as
-        // success regardless of code, so 201 is asserted here to match the
-        // installed library's verified behavior instead of the plan's assumption.
         $response->assertStatus(201);
         $this->assertDatabaseCount('tenants', 1);
 
@@ -36,20 +30,46 @@ class RegistrationTest extends TestCase
         $this->assertSame($tenant->id, $user->tenant_id);
     }
 
-    public function test_registration_rejects_duplicate_email(): void
+    public function test_registration_does_not_authenticate_the_new_user(): void
     {
-        $tenant = Tenant::factory()->create();
-        User::factory()->for($tenant)->create(['email' => 'ana@example.com']);
-
-        $response = $this->postJson('/register', [
+        $this->postJson('/register', [
             'name' => 'Ana Silva',
             'email' => 'ana@example.com',
             'password' => 'Str0ng!Passw0rd',
             'password_confirmation' => 'Str0ng!Passw0rd',
         ]);
 
-        $response->assertStatus(422);
-        $response->assertJsonValidationErrors(['email']);
+        $this->assertGuest();
+    }
+
+    public function test_registration_with_duplicate_email_returns_the_identical_response_and_creates_nothing(): void
+    {
+        $existingTenant = Tenant::factory()->create();
+        User::factory()->for($existingTenant)->create(['email' => 'ana@example.com']);
+
+        $newEmailResponse = $this->postJson('/register', [
+            'name' => 'Bruna Costa',
+            'email' => 'bruna@example.com',
+            'password' => 'Str0ng!Passw0rd',
+            'password_confirmation' => 'Str0ng!Passw0rd',
+        ]);
+
+        $duplicateEmailResponse = $this->postJson('/register', [
+            'name' => 'Ana Impostor',
+            'email' => 'ana@example.com',
+            'password' => 'Str0ng!Passw0rd',
+            'password_confirmation' => 'Str0ng!Passw0rd',
+        ]);
+
+        $newEmailResponse->assertStatus(201);
+        $duplicateEmailResponse->assertStatus(201);
+        $this->assertSame($newEmailResponse->getContent(), $duplicateEmailResponse->getContent());
+
+        // Only the pre-existing tenant plus the one created for bruna@example.com — none for the duplicate attempt.
+        $this->assertDatabaseCount('tenants', 2);
+        $this->assertDatabaseCount('users', 2);
+        $this->assertDatabaseMissing('users', ['name' => 'Ana Impostor']);
+        $this->assertGuest();
     }
 
     public function test_registration_rejects_weak_password(): void
@@ -95,7 +115,6 @@ class RegistrationTest extends TestCase
             'password_confirmation' => 'Str0ng!Passw0rd',
         ]);
 
-        // See note above: Fortify's installed default RegisterResponse returns 201 for JSON.
         $response->assertStatus(201);
         $this->assertDatabaseHas('users', ['name' => '<script>alert(1)</script>']);
     }
@@ -124,5 +143,26 @@ class RegistrationTest extends TestCase
 
         $response->assertStatus(422);
         $response->assertJsonValidationErrors(['name']);
+    }
+
+    public function test_registration_is_rate_limited(): void
+    {
+        for ($i = 0; $i < 6; $i++) {
+            $this->postJson('/register', [
+                'name' => "User $i",
+                'email' => "user{$i}@example.com",
+                'password' => 'Str0ng!Passw0rd',
+                'password_confirmation' => 'Str0ng!Passw0rd',
+            ])->assertStatus(201);
+        }
+
+        $response = $this->postJson('/register', [
+            'name' => 'One Too Many',
+            'email' => 'one-too-many@example.com',
+            'password' => 'Str0ng!Passw0rd',
+            'password_confirmation' => 'Str0ng!Passw0rd',
+        ]);
+
+        $response->assertStatus(429);
     }
 }

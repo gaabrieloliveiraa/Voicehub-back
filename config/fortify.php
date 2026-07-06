@@ -161,8 +161,6 @@ return [
     |
     */
 
-    'features' => [
-        Features::registration(),
-    ],
+    'features' => [],
 
 ];
