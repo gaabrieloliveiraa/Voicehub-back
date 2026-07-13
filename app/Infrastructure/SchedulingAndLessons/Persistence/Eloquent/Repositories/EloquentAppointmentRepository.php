@@ -8,6 +8,7 @@ use App\Domain\SchedulingAndLessons\Enums\AppointmentType;
 use App\Domain\SchedulingAndLessons\Ports\AppointmentRepositoryInterface;
 use App\Domain\SchedulingAndLessons\ValueObjects\AppointmentPeriod;
 use App\Infrastructure\SchedulingAndLessons\Persistence\Eloquent\Models\AppointmentModel;
+use Carbon\Carbon;
 
 final class EloquentAppointmentRepository implements AppointmentRepositoryInterface
 {
@@ -55,6 +56,21 @@ final class EloquentAppointmentRepository implements AppointmentRepositoryInterf
         $model = AppointmentModel::query()->where('tenant_id', $tenantId)->find($id);
 
         return $model ? $this->toDomain($model) : null;
+    }
+
+    public function findByTenantAndMonth(int $tenantId, int $year, int $month): array
+    {
+        $start = Carbon::create($year, $month, 1)->startOfMonth()->toDateString();
+        $end = Carbon::create($year, $month, 1)->endOfMonth()->toDateString();
+
+        $models = AppointmentModel::query()
+            ->where('tenant_id', $tenantId)
+            ->whereBetween('date', [$start, $end])
+            ->orderBy('date')
+            ->orderBy('start_time')
+            ->get();
+
+        return $models->map(fn (AppointmentModel $model) => $this->toDomain($model))->all();
     }
 
     private function toDomain(AppointmentModel $model): Appointment

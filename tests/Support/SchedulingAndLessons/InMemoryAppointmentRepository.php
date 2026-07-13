@@ -45,4 +45,18 @@ final class InMemoryAppointmentRepository implements AppointmentRepositoryInterf
 
         return null;
     }
+
+    public function findByTenantAndMonth(int $tenantId, int $year, int $month): array
+    {
+        $matches = array_filter(
+            $this->stored,
+            fn (Appointment $a) => $a->tenantId === $tenantId
+                && (int) substr($a->period->getDate(), 0, 4) === $year
+                && (int) substr($a->period->getDate(), 5, 2) === $month,
+        );
+
+        usort($matches, fn (Appointment $a, Appointment $b) => [$a->period->getDate(), $a->period->getStartTime()] <=> [$b->period->getDate(), $b->period->getStartTime()]);
+
+        return array_values($matches);
+    }
 }

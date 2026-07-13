@@ -15,4 +15,9 @@ interface AppointmentRepositoryInterface
     public function findConflicting(int $tenantId, AppointmentPeriod $period, ?int $excludeId = null): array;
 
     public function findById(int $tenantId, int $id): ?Appointment;
+
+    /**
+     * @return Appointment[]
+     */
+    public function findByTenantAndMonth(int $tenantId, int $year, int $month): array;
 }

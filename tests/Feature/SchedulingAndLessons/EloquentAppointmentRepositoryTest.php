@@ -109,4 +109,43 @@ class EloquentAppointmentRepositoryTest extends TestCase
 
         $this->assertNull($repository->findById($otherTenant->id, $saved->id));
     }
+
+    public function test_find_by_tenant_and_month_returns_only_matching_month_and_tenant(): void
+    {
+        $tenant = Tenant::factory()->create();
+        $otherTenant = Tenant::factory()->create();
+        $student = StudentModel::factory()->for($tenant, 'tenant')->create();
+        $otherStudent = StudentModel::factory()->for($otherTenant, 'tenant')->create();
+        $repository = new EloquentAppointmentRepository();
+
+        Sanctum::actingAs(User::factory()->for($tenant)->create());
+        $inMonth = $repository->save(Appointment::schedule($tenant->id, $student->id, AppointmentType::CANTO, new AppointmentPeriod('2026-09-15', '10:00', '11:00')));
+        $repository->save(Appointment::schedule($tenant->id, $student->id, AppointmentType::CANTO, new AppointmentPeriod('2026-08-31', '10:00', '11:00')));
+        $repository->save(Appointment::schedule($tenant->id, $student->id, AppointmentType::CANTO, new AppointmentPeriod('2026-10-01', '10:00', '11:00')));
+
+        Sanctum::actingAs(User::factory()->for($otherTenant)->create());
+        $repository->save(Appointment::schedule($otherTenant->id, $otherStudent->id, AppointmentType::CANTO, new AppointmentPeriod('2026-09-15', '10:00', '11:00')));
+
+        Sanctum::actingAs(User::factory()->for($tenant)->create());
+        $results = $repository->findByTenantAndMonth($tenant->id, 2026, 9);
+
+        $this->assertCount(1, $results);
+        $this->assertSame($inMonth->id, $results[0]->id);
+    }
+
+    public function test_find_by_tenant_and_month_orders_by_date_then_start_time(): void
+    {
+        $tenant = Tenant::factory()->create();
+        $student = StudentModel::factory()->for($tenant, 'tenant')->create();
+        Sanctum::actingAs(User::factory()->for($tenant)->create());
+        $repository = new EloquentAppointmentRepository();
+
+        $second = $repository->save(Appointment::schedule($tenant->id, $student->id, AppointmentType::CANTO, new AppointmentPeriod('2026-09-15', '14:00', '15:00')));
+        $first = $repository->save(Appointment::schedule($tenant->id, $student->id, AppointmentType::FONO, new AppointmentPeriod('2026-09-10', '09:00', '10:00')));
+        $third = $repository->save(Appointment::schedule($tenant->id, $student->id, AppointmentType::CANTO, new AppointmentPeriod('2026-09-15', '08:00', '09:00')));
+
+        $results = $repository->findByTenantAndMonth($tenant->id, 2026, 9);
+
+        $this->assertSame([$first->id, $third->id, $second->id], array_map(fn ($a) => $a->id, $results));
+    }
 }
