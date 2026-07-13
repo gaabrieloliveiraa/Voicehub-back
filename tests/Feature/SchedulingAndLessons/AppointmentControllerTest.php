@@ -152,4 +152,71 @@ class AppointmentControllerTest extends TestCase
         $response->assertStatus(422);
         $this->assertDatabaseCount('appointments', 0);
     }
+
+    public function test_lists_only_appointments_in_requested_month_for_authenticated_tenant(): void
+    {
+        $tenant = Tenant::factory()->create();
+        $otherTenant = Tenant::factory()->create();
+        $student = StudentModel::factory()->for($tenant, 'tenant')->create();
+        $otherStudent = StudentModel::factory()->for($otherTenant, 'tenant')->create();
+        Sanctum::actingAs(User::factory()->for($tenant)->create());
+
+        $this->postJson('/api/appointments', [
+            'student_id' => $student->id,
+            'type' => 'CANTO',
+            'date' => '2026-09-15',
+            'start_time' => '10:00',
+            'end_time' => '11:00',
+        ])->assertStatus(201);
+        $this->postJson('/api/appointments', [
+            'student_id' => $student->id,
+            'type' => 'CANTO',
+            'date' => '2026-08-15',
+            'start_time' => '10:00',
+            'end_time' => '11:00',
+        ])->assertStatus(201);
+
+        Sanctum::actingAs(User::factory()->for($otherTenant)->create());
+        $this->postJson('/api/appointments', [
+            'student_id' => $otherStudent->id,
+            'type' => 'CANTO',
+            'date' => '2026-09-15',
+            'start_time' => '12:00',
+            'end_time' => '13:00',
+        ])->assertStatus(201);
+
+        Sanctum::actingAs(User::factory()->for($tenant)->create());
+        $response = $this->getJson('/api/appointments?year=2026&month=9');
+
+        $response->assertStatus(200);
+        $response->assertJsonCount(1, 'data');
+        $response->assertJsonPath('data.0.date', '2026-09-15');
+    }
+
+    public function test_list_rejects_unauthenticated_request(): void
+    {
+        $response = $this->getJson('/api/appointments?year=2026&month=9');
+
+        $response->assertStatus(401);
+    }
+
+    public function test_list_rejects_missing_year_or_month(): void
+    {
+        Sanctum::actingAs(User::factory()->for(Tenant::factory()->create())->create());
+
+        $response = $this->getJson('/api/appointments');
+
+        $response->assertStatus(422);
+        $response->assertJsonValidationErrors(['year', 'month']);
+    }
+
+    public function test_list_rejects_out_of_range_month(): void
+    {
+        Sanctum::actingAs(User::factory()->for(Tenant::factory()->create())->create());
+
+        $response = $this->getJson('/api/appointments?year=2026&month=13');
+
+        $response->assertStatus(422);
+        $response->assertJsonValidationErrors(['month']);
+    }
 }
